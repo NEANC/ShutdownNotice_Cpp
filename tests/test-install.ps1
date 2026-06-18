@@ -117,7 +117,7 @@ if ($parseErrors.Count -eq 0) {
 }
 Assert-True "install-core.ps1 AST 解析成功" ($ast2 -ne $null)
 $funcNames2 = $ast2.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name }
-$requiredFuncs = @("Main", "Invoke-Download", "New-EventTask", "Register-AllTasks", "Get-LatestRelease", "Uninstall-ShutdownNotice")
+$requiredFuncs = @("Main", "Invoke-Download", "New-EventTask", "New-BootTask", "Register-AllTasks", "Get-LatestRelease", "Uninstall-ShutdownNotice", "Invoke-GpoDeploy")
 foreach ($f in $requiredFuncs) {
     Assert-True "函数 $f 已定义" ($funcNames2 -contains $f)
 }

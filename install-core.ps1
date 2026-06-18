@@ -139,6 +139,56 @@ $Script:TaskTemplate = @'
 </Task>
 '@
 
+# 启动通知任务模板 (BootTrigger)
+$Script:BootTaskTemplate = @'
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Date>__TIME__</Date>
+    <Author>__AUTHOR__</Author>
+    <Description>__DESC__</Description>
+    <URI>\__FOLDER__\__NAME__</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>__USERID__</UserId>
+      <LogonType>S4U</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>true</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>__EXEPATH__</Command>
+      <WorkingDirectory>__WORKDIR__</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+'@
+
 # 辅助函数
 function Write-Step {
     param([string]$Message)
@@ -354,6 +404,52 @@ function New-EventTask {
     }
 }
 
+# 注册启动通知任务 (BootTrigger → poweron.exe)
+function New-BootTask {
+    param(
+        [string]$TaskName,
+        [string]$Description,
+        [string]$ExePath
+    )
+
+    $taskFullName = "$TaskFolder\$TaskName"
+    $xmlFile = Join-Path $env:TEMP "$TaskName.xml"
+
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $userId = $currentUser.User.Value
+    $author = $currentUser.Name
+
+    $timeStr = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss")
+    $workDir = Split-Path -Parent $ExePath
+    $xml = $Script:BootTaskTemplate.
+        Replace("__TIME__", $timeStr).
+        Replace("__AUTHOR__", $author).
+        Replace("__DESC__", $Description).
+        Replace("__FOLDER__", $TaskFolder).
+        Replace("__NAME__", $TaskName).
+        Replace("__USERID__", $userId).
+        Replace("__EXEPATH__", $ExePath).
+        Replace("__WORKDIR__", $workDir)
+
+    $utf16 = [System.Text.Encoding]::Unicode
+    [System.IO.File]::WriteAllText($xmlFile, $xml, $utf16)
+
+    try {
+        cmd.exe /c "schtasks /create /tn `"$TaskFolder`" /f >nul 2>nul"
+        $null = $LASTEXITCODE
+
+        $result = schtasks /create /tn $taskFullName /xml $xmlFile /f 2>&1
+        $createExit = $LASTEXITCODE
+        if ($createExit -eq 0) {
+            Write-OK "已注册: $taskFullName"
+        } else {
+            Write-Err "注册失败: $taskFullName — $result"
+        }
+    } finally {
+        Remove-Item $xmlFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Register-AllTasks {
     Write-Step "注册计划任务"
 
@@ -379,14 +475,18 @@ function Register-AllTasks {
                       -ExePath $exePath
     }
 
-    # poweroff.exe / poweron.exe — 开关机脚本，无事件触发器，仅提示
+    # poweroff.exe — 关机脚本，需组策略配置
     $poweroffExe = Join-Path $InstallPath "poweroff.exe"
     if (Test-Path $poweroffExe) {
         Write-Warn "poweroff.exe 需通过组策略配置为关机脚本，详见 README.md"
     }
+
+    # poweron.exe — 启动通知，注册为 BootTrigger 计划任务
     $poweronExe = Join-Path $InstallPath "poweron.exe"
     if (Test-Path $poweronExe) {
-        Write-Warn "poweron.exe 需通过组策略配置为开机脚本，详见 README.md"
+        New-BootTask -TaskName "启动告知" `
+                     -Description "系统启动时推送通知（获取计算机名与启动时间）" `
+                     -ExePath $poweronExe
     }
 }
 
@@ -405,6 +505,14 @@ function Uninstall-ShutdownNotice {
         } else {
             Write-Warn "任务不存在或删除失败: $taskFullName"
         }
+    }
+
+    # 删除启动告知任务
+    $bootTaskName = "$TaskFolder\启动告知"
+    cmd.exe /c "schtasks /delete /tn `"$bootTaskName`" /f >nul 2>nul"
+    if ($LASTEXITCODE -eq 0) {
+        Write-OK "已删除任务: $bootTaskName"
+        $removedCount++
     }
 
     # 尝试删除任务文件夹（如果已空）
@@ -432,6 +540,40 @@ function Uninstall-ShutdownNotice {
 }
 
 
+# GPO 脚本部署 (调用 gpo-scripts.ps1)
+function Invoke-GpoDeploy {
+    param([switch]$Uninstall)
+
+    $gpoScript = Join-Path $PSScriptRoot 'gpo-scripts.ps1'
+
+    # 本地找不到则从 GitHub 下载
+    if (-not (Test-Path $gpoScript)) {
+        Write-Host ''
+        Write-Host "  正在获取 GPO 部署脚本..." -ForegroundColor Cyan
+        $gpoUrl = "https://raw.githubusercontent.com/$Repo/$branch/gpo-scripts.ps1"
+        $gpoScript = Join-Path $env:TEMP 'gpo-scripts.ps1'
+        try {
+            $client = New-Object Net.WebClient
+            $bytes = $client.DownloadData($gpoUrl)
+            $code = [System.Text.Encoding]::UTF8.GetString($bytes)
+            $code = $code -replace "(`r`n|`n|`r)", "`r`n"
+            $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+            [System.IO.File]::WriteAllText($gpoScript, $code, $utf8Bom)
+            Write-Host "  已下载: $gpoUrl" -ForegroundColor Gray
+        } catch {
+            Write-Host "  错误: 无法获取 GPO 部署脚本" -ForegroundColor Red
+            Write-Host "  URL: $gpoUrl" -ForegroundColor Gray
+            Write-Host "  请确保仓库中存在 gpo-scripts.ps1 文件" -ForegroundColor Yellow
+            return
+        }
+    }
+
+    $gpoArgs = @('-InstallPath', $InstallPath)
+    if ($Uninstall) { $gpoArgs += '-Uninstall' }
+    & $gpoScript @gpoArgs
+}
+
+
 # 主流程
 function Main {
     if ($Uninstall) {
@@ -448,6 +590,10 @@ function Main {
         Write-Host ""
 
         Uninstall-ShutdownNotice
+
+        if ($DeployGpoScripts) {
+            Invoke-GpoDeploy -Uninstall
+        }
 
         Write-Host ""
         Write-Host "  卸载完成！" -ForegroundColor Green
@@ -565,6 +711,10 @@ function Main {
 
     # 注册任务
     Register-AllTasks
+
+    if ($DeployGpoScripts) {
+        Invoke-GpoDeploy
+    }
 
     Write-Host ""
     Write-Host "  安装完成！" -ForegroundColor Green
