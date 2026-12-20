@@ -36,11 +36,11 @@ int main() {
         desp += wide_to_utf8(std::wstring_view(time_buf));
         desp += "** 时进入关机程序";
 
-        send_notify("计算机正在关机", desp);
+        const bool sent = send_notify("计算机正在关机", desp);
 #ifdef SN_DEBUG_TIMING
         debug_wait_if_enabled();
 #endif
-        return 0;
+        return sent ? 0 : 1;
     } catch (...) {
 #ifdef SN_DEBUG_TIMING
         debug_wait_if_enabled();

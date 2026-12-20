@@ -152,6 +152,7 @@ $Script:BootTaskTemplate = @'
   <Triggers>
     <BootTrigger>
       <Enabled>true</Enabled>
+      <Delay>PT30S</Delay>
     </BootTrigger>
   </Triggers>
   <Principals>
@@ -183,6 +184,7 @@ $Script:BootTaskTemplate = @'
   <Actions Context="Author">
     <Exec>
       <Command>__EXEPATH__</Command>
+      <Arguments>--replay</Arguments>
       <WorkingDirectory>__WORKDIR__</WorkingDirectory>
     </Exec>
   </Actions>
@@ -373,14 +375,14 @@ function New-EventTask {
     $workDir = Split-Path -Parent $ExePath
     $xml = $Script:TaskTemplate.
         Replace("__TIME__", $timeStr).
-        Replace("__AUTHOR__", $author).
-        Replace("__DESC__", $Description).
+        Replace("__AUTHOR__", [Security.SecurityElement]::Escape($author)).
+        Replace("__DESC__", [Security.SecurityElement]::Escape($Description)).
         Replace("__FOLDER__", $TaskFolder).
         Replace("__NAME__", $TaskName).
         Replace("__EVENTID__", [string]$EventID).
         Replace("__USERID__", $userId).
-        Replace("__EXEPATH__", $ExePath).
-        Replace("__WORKDIR__", $workDir)
+        Replace("__EXEPATH__", [Security.SecurityElement]::Escape($ExePath)).
+        Replace("__WORKDIR__", [Security.SecurityElement]::Escape($workDir))
 
     # 写入临时文件
     $utf16 = [System.Text.Encoding]::Unicode
@@ -423,13 +425,13 @@ function New-BootTask {
     $workDir = Split-Path -Parent $ExePath
     $xml = $Script:BootTaskTemplate.
         Replace("__TIME__", $timeStr).
-        Replace("__AUTHOR__", $author).
-        Replace("__DESC__", $Description).
+        Replace("__AUTHOR__", [Security.SecurityElement]::Escape($author)).
+        Replace("__DESC__", [Security.SecurityElement]::Escape($Description)).
         Replace("__FOLDER__", $TaskFolder).
         Replace("__NAME__", $TaskName).
         Replace("__USERID__", $userId).
-        Replace("__EXEPATH__", $ExePath).
-        Replace("__WORKDIR__", $workDir)
+        Replace("__EXEPATH__", [Security.SecurityElement]::Escape($ExePath)).
+        Replace("__WORKDIR__", [Security.SecurityElement]::Escape($workDir))
 
     $utf16 = [System.Text.Encoding]::Unicode
     [System.IO.File]::WriteAllText($xmlFile, $xml, $utf16)
@@ -450,7 +452,97 @@ function New-BootTask {
     }
 }
 
+# 在任务注册前建立系统日志基准。升级时保留已确认的记录号。
+function Initialize-EventState {
+    $path = Join-Path $InstallPath 'state.ini'
+    if (Test-Path -LiteralPath $path) { return }
+
+    try {
+        $latest = Get-WinEvent -LogName System -MaxEvents 1 -ErrorAction Stop
+        $recordId = $latest.RecordId
+        $time = $latest.TimeCreated.ToFileTimeUtc()
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+        $recordId = 0
+        $time = 0
+    }
+    $lines = @('[LastNotified]')
+    foreach ($task in $Script:EventTasks) {
+        if ($task.ID -ne 1074) { $lines += "$($task.ID) = $recordId" }
+    }
+    $lines += @('', '[System]', "Time=$time")
+    $temp = Join-Path $InstallPath ([IO.Path]::GetRandomFileName())
+    try {
+        [IO.File]::WriteAllLines($temp, $lines, [Text.Encoding]::ASCII)
+        Move-Item -LiteralPath $temp -Destination $path -ErrorAction Stop
+    } finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+    }
+}
+
+# 保留已有配置及注释，仅在缺项或收到安装参数时更新。
+function Initialize-NotificationConfig {
+    $path = Join-Path $InstallPath 'config.ini'
+    if (-not (Test-Path -LiteralPath $path)) {
+        # poweron 首次运行先生成配置，不依赖已存在的系统事件。
+        $poweron = Join-Path $InstallPath 'poweron.exe'
+        if ($Script:VerifiedExes -notcontains $poweron) { throw '缺少已验证的 poweron.exe' }
+        $null = & $poweron 1>$null 2>$null
+        if (-not (Test-Path -LiteralPath $path)) { throw '无法初始化 config.ini' }
+    }
+    $defaults = [ordered]@{
+        serverchan = @{ sendkey = '' }
+        dingtalk   = @{ access_token = ''; secret = '' }
+        notify     = @{ mode = 'failover'; primary = 'dingtalk' }
+        http       = @{ ack_mode = 'response_header' }
+    }
+    $values = @{
+        sendkey = $SendKey; access_token = $AccessToken; secret = $Secret
+        mode = $NotifyMode; primary = $NotifyPrimary; ack_mode = $AckMode
+    }
+    $lines = [Collections.Generic.List[string]]::new()
+    $lines.AddRange([IO.File]::ReadAllLines($path))
+    $changed = $false
+    foreach ($section in $defaults.Keys) {
+        $start = $lines.FindIndex([Predicate[string]]{ param($line) $line.Trim() -eq "[$section]" })
+        if ($start -lt 0) {
+            $lines.Add("[$section]")
+            $start = $lines.Count - 1
+        }
+        $keys = $defaults[$section]
+        $i = $start + 1
+        while ($i -lt $lines.Count -and $lines[$i] -notmatch '^\s*\[') {
+            if ($lines[$i] -match '^\s*(\w+)\s*=') {
+                $key = $Matches[1]
+                if ($keys.ContainsKey($key)) {
+                    if ($values[$key] -and $values[$key] -ne $keys[$key]) {
+                        $lines[$i] = "$key = $($values[$key])"
+                        $changed = $true
+                    }
+                    $keys.Remove($key)
+                }
+            }
+            $i++
+        }
+        foreach ($key in $keys.Keys) {
+            $lines.Insert($i, "$key = $($values[$key])")
+            $changed = $true
+        }
+    }
+    if ($changed) {
+        $temp = Join-Path $InstallPath ([IO.Path]::GetRandomFileName())
+        try {
+            [IO.File]::WriteAllLines($temp, $lines, [Text.UTF8Encoding]::new($false))
+            [IO.File]::Replace($temp, $path, [NullString]::Value)
+        } finally {
+            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+        }
+    }
+}
+
+# 注册独立事件任务以及开机补发任务。
 function Register-AllTasks {
+    Initialize-EventState
     Write-Step "注册计划任务"
 
     # 检查任务文件夹是否已存在（首次安装必然失败，用 cmd.exe 隔离）
@@ -471,7 +563,7 @@ function Register-AllTasks {
 
         New-EventTask -EventID $task.ID `
                       -TaskName $task.Name `
-                      -Description $task.Description `
+                      -Description $task.Desc `
                       -ExePath $exePath
     }
 
@@ -485,7 +577,7 @@ function Register-AllTasks {
     $poweronExe = Join-Path $InstallPath "poweron.exe"
     if (Test-Path $poweronExe) {
         New-BootTask -TaskName "启动告知" `
-                     -Description "系统启动时推送通知（获取计算机名与启动时间）" `
+                     -Description "启动后延迟 30 秒补发未确认的 41、6005、6006、6008 事件" `
                      -ExePath $poweronExe
     }
 }
@@ -617,96 +709,8 @@ function Main {
     # 下载构建产物
     Invoke-Download
 
-    # 初始化配置文件：若已存在则校验完整性，不完整则重建
     if ($Script:VerifiedExes) {
-        Write-Host "  初始化配置文件..."
-        $configPath = Join-Path $InstallPath 'config.ini'
-
-        # 必需的节及其键（用于校验已有文件是否完整）
-        $requiredConfig = @{
-            'serverchan' = @('sendkey')
-            'dingtalk'   = @('access_token', 'secret')
-            'notify'     = @('mode', 'primary')
-            'http'       = @('ack_mode')
-        }
-
-        $needRegenerate = $true
-        if (Test-Path $configPath) {
-            $existingLines = Get-Content $configPath -Encoding UTF8
-            $existingSections = @{}
-            $currentSec = ''
-            foreach ($line in $existingLines) {
-                if ($line -match '^\s*\[(.+)\]\s*$') {
-                    $currentSec = $Matches[1]
-                    $existingSections[$currentSec] = @()
-                } elseif ($line -match '^\s*([^#;=]+)\s*=' -and $currentSec) {
-                    $existingSections[$currentSec] += $Matches[1].Trim()
-                }
-            }
-
-            # 逐节比对
-            $missing = @()
-            foreach ($sec in $requiredConfig.Keys) {
-                if (-not $existingSections.ContainsKey($sec)) {
-                    $missing += "[$sec] (节缺失)"
-                    continue
-                }
-                foreach ($key in $requiredConfig[$sec]) {
-                    if ($key -notin $existingSections[$sec]) {
-                        $missing += "[$sec] $key (键缺失)"
-                    }
-                }
-            }
-
-            if ($missing.Count -eq 0) {
-                Write-OK "config.ini 已存在且结构完整，跳过生成"
-                $needRegenerate = $false
-            } else {
-                Write-Warn "config.ini 不完整，将重建"
-                foreach ($m in $missing) { Write-Host "    缺少: $m" -ForegroundColor Gray }
-                Remove-Item $configPath -Force
-            }
-        }
-
-        if ($needRegenerate) {
-            $null = & $Script:VerifiedExes[0] 1>$null 2>$null
-        }
-
-        if (Test-Path $configPath) {
-            if ($needRegenerate) {
-                Write-OK "config.ini 已自动生成"
-            }
-
-            # 写入用户通过命令行传递的配置（覆盖模板默认值）
-            $configLines = Get-Content $configPath -Encoding UTF8
-            $section = ""
-            for ($i = 0; $i -lt $configLines.Count; $i++) {
-                $line = $configLines[$i]
-                if ($line -match '^\s*\[(.+)\]\s*$') {
-                    $section = $Matches[1]
-                    continue
-                }
-                if ($line -match '^\s*([^#;=]+)\s*=\s*.*$') {
-                    $key = $Matches[1].Trim()
-                    $newVal = $null
-                    switch ("$section.$key") {
-                        'serverchan.sendkey'  { if ($SendKey)      { $newVal = $SendKey } }
-                        'dingtalk.access_token' { if ($AccessToken) { $newVal = $AccessToken } }
-                        'dingtalk.secret'      { if ($Secret)      { $newVal = $Secret } }
-                        'notify.mode'          { if ($NotifyMode -ne 'failover')   { $newVal = $NotifyMode } }
-                        'notify.primary'       { if ($NotifyPrimary -ne 'dingtalk') { $newVal = $NotifyPrimary } }
-                        'http.ack_mode'        { if ($AckMode -ne 'response_header') { $newVal = $AckMode } }
-                    }
-                    if ($newVal) {
-                        $configLines[$i] = "$key = $newVal"
-                        Write-OK "  已配置 [$section] $key = $newVal"
-                    }
-                }
-            }
-            Set-Content $configPath -Value $configLines -Encoding UTF8
-        } else {
-            Write-Warn "config.ini 未生成，请检查 exe 是否运行正常"
-        }
+        Initialize-NotificationConfig
     }
 
     # 注册任务
@@ -731,4 +735,4 @@ function Main {
     Write-Host ""
 }
 
-Main
+if ($MyInvocation.InvocationName -ne '.') { Main }

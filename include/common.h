@@ -12,6 +12,9 @@ struct EventInfo {
     std::wstring date;      ///< 事件发生时间
     std::wstring computer;  ///< 计算机名称
     std::wstring desc;      ///< 事件详细描述
+    unsigned long event_id = 0;
+    unsigned long long record_id = 0;
+    unsigned long long file_time = 0;  ///< UTC FILETIME，用于识别日志清空后复用的记录号
 };
 
 /** 任务计划程序通过 ValueQueries 传入的事件参数 */
@@ -48,6 +51,9 @@ void debug_wait_if_enabled();
  */
 bool query_latest_event(unsigned long event_id, EventInfo& info);
 
+/** 普通通知沿用配置，事件通知要求业务回执，补发另用较长超时。 */
+enum class Delivery { Configured, Event, Replay };
+
 /**
  * 通过 Server酱 发送通知
  *
@@ -55,7 +61,8 @@ bool query_latest_event(unsigned long event_id, EventInfo& info);
  * @param desp  通知内容 (UTF-8, 支持 Markdown)
  * @return true 发送成功, false 发送失败
  */
-bool send_serverchan_notify(const std::string& title, const std::string& desp);
+bool send_serverchan_notify(const std::string& title, const std::string& desp,
+                            Delivery delivery = Delivery::Configured);
 
 /**
  * 通过钉钉机器人 Webhook 发送通知
@@ -67,22 +74,26 @@ bool send_serverchan_notify(const std::string& title, const std::string& desp);
  * @param desp  通知内容 (UTF-8, 支持 Markdown)
  * @return true 发送成功, false 发送失败
  */
-bool send_dingtalk_notify(const std::string& title, const std::string& desp);
+bool send_dingtalk_notify(const std::string& title, const std::string& desp,
+                          Delivery delivery = Delivery::Configured);
 
 /**
  * 统一通知入口：根据 config.ini 配置自动选择推送渠道
  *
- * 优先级：同时尝试所有已配置的渠道（Server酱 + 钉钉）
- * 任一渠道成功即视为整体成功（仅记录错误日志，不中断其他渠道）
+ * 根据主通道和通知策略选择渠道，任一渠道按指定确认模式成功即返回 true。
  *
  * @param title 通知标题 (UTF-8, 支持 Markdown)
  * @param desp  通知内容 (UTF-8, 支持 Markdown)
  */
-void send_notify(const std::string& title, const std::string& desp);
+bool send_notify(const std::string& title, const std::string& desp,
+                 Delivery delivery = Delivery::Configured);
+
+/** 从 System 日志补发未确认的四类事件。 */
+int replay_events();
 
 /**
  * 解析命令行参数中的事件信息
- * 支持通过 --event-id / --time / --computer 等参数跳过日志查询
+ * 读取 --event-id / --record / --time / --computer / --provider。
  *
  * @param argc 命令行参数数量
  * @param argv 命令行参数
@@ -91,31 +102,5 @@ void send_notify(const std::string& title, const std::string& desp);
  */
 bool parse_event_args(int argc, wchar_t* argv[], EventArgs& out);
 
-/**
- * 便捷函数：查询事件日志并发送通知
- *
- * @param event_id     Windows 事件 ID
- * @param title        通知标题
- * @param event_label  事件标签，如 "事件ID: 41"
- * @return int 0 成功, 1 失败
- */
-int process_event_notify(unsigned long event_id,
-                         const std::string& title,
-                         const std::string& event_label);
-
-/**
- * 便捷函数：查询事件日志并发送通知（接受任务计划程序入参）
- *
- * Task Scheduler 可通过 ValueQueries 把事件字段传给 exe，
- * 此时跳过 EvtQuery/EvtRender，直接使用传入的字段。
- *
- * @param event_id     Windows 事件 ID
- * @param title        通知标题
- * @param event_label  事件标签
- * @param args         任务计划程序传入的事件参数（可为 nullptr 走回退查询）
- * @return int 0 成功, 1 失败
- */
-int process_event_notify(unsigned long event_id,
-                         const std::string& title,
-                         const std::string& event_label,
-                         const EventArgs* args);
+/** 实时处理任务传入的事件，缺少参数时回退到最新匹配记录。 */
+int process_event_notify(unsigned long event_id, const EventArgs* args = nullptr);

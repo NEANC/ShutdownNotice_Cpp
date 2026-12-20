@@ -24,15 +24,34 @@ Windows 系统事件日志监控与通知工具，通过 Server酱 / 钉钉机�
 | -------------- | ------- | ------------------------------------ |
 | `ID41.exe`     | 41      | 系统未正常关机即重启                 |
 | `ID1074.exe`   | 1074    | 用户或程序发起关机                   |
-| `ID6005.exe`   | 6005    | 事件日志服务已启动                   |
+| `ID6005.exe`   | 6005    | 以“系统启动完成”为标题发送开机通知   |
 | `ID6006.exe`   | 6006    | 事件日志服务已停止                   |
 | `ID6008.exe`   | 6008    | 上一次系统关闭是意外的               |
 | `poweroff.exe` | —       | 获取当前计算机名和时间，发送关机通知 |
-| `poweron.exe`  | —       | 获取当前计算机名和时间，发送开机通知 |
+| `poweron.exe`  | —       | 无参数时单独通知，`--replay` 时补发事件 |
+
+### 实时通知与开机补发
+
+安装程序在任务计划程序的 `Shutdown Notice` 文件夹中启用 **5 个事件任务和 1 个启动告知任务**。关机初期的 1074 由独立任务立即推送，继续使用 `config.ini` 里的 `ack_mode`。它不等待补发任务，也不参加去重或补发。关机过快时仍可能漏掉 1074。
+
+事件日志服务启动时，任务计划程序可能还没有就绪。事件日志服务停止时，任务计划程序也可能已经停止接收事件。为此，“启动告知”在开机 30 秒后执行 `poweron.exe --replay`，按 System 日志的记录号升序补发以下事件。
+
+| 来源 | 事件 ID | 通知内容 |
+| --- | --- | --- |
+| EventLog | 6006 | 上次关机，显示原始日志时间并标注补发 |
+| Microsoft-Windows-Kernel-Power | 41 | 异常重启 |
+| EventLog | 6008 | 上次意外关机，与 41 分别发送 |
+| EventLog | 6005 | 系统启动完成，保留事件编号。同一条记录只通知一次 |
+
+四个事件任务和启动任务共用程序目录里的 `state.ini`，运行账户需要对该目录有写权限。首次安装以当前 System 日志末尾为基准，不发送之前的记录。升级时保留已有进度和配置，旧配置缺少的键会自动补齐。请同时更新所有程序和计划任务，旧版 `poweron.exe` 不支持补发。
+
+- 对这四类事件，即使配置了 `send_completed`，也要收到 HTTP 2xx 和至少一个所选渠道的成功回执才会更新进度。Server酱要求 `code = 0`，钉钉要求 `errcode = 0`。
+- 实时任务使用短超时。开机补发时各网络阶段超时为 5 秒，失败后每隔 15 秒重试一轮，最多额外 3 轮。同类记录按顺序确认，某类失败不影响其他类型。程序返回 0 表示成功或无需补发，非零表示处理失败。
+- 断电期间无法推送。恢复网络后，可在安装目录手动执行 `.\poweron.exe --replay`。收不到回执或确认后无法保存进度时，下次处理可能重复推送。已被系统日志覆盖或清除的记录无法找回。
 
 ## 配置
 
-首次运行任一程序时，会自动生成 `config.ini` 。填写配置后重新运行即可。
+安装时会自动生成 `config.ini`。手动部署时，将各程序放在同一目录，先运行一次无参数的 `poweron.exe` 生成配置，再填写推送渠道。首次执行 `poweron.exe --replay` 会为缺失的状态文件建立基准。
 
 ### 方法一：任务计划程序
 
@@ -40,12 +59,13 @@ Windows 系统事件日志监控与通知工具，通过 Server酱 / 钉钉机�
 2. 创建任务 → 触发器 → 新建 → "发生事件时"
 3. 日志：`系统`，源：按需选择，事件 ID：对应事件
 4. 操作 → 启动程序 → 选择对应的 `.exe`
+5. 另建一个“启动时”任务，延迟 30 秒，执行 `poweron.exe`，参数填写 `--replay`。
 
 ### 方法二：组策略开关机脚本
 
 1. `gpedit.msc` → 计算机配置 → Windows 设置 → 脚本（启动/关机）
 2. 关机 → 添加 `poweroff.exe`
-3. 启动 → 添加 `poweron.exe`
+3. 启动 → 添加 `poweron.exe`。无参数会单独发送一次开机通知，已启用补发时可省略这一步，避免收到两条开机消息。
 
 ---
 
@@ -117,15 +137,19 @@ $SN_UNINSTALL=$true; $SN_REMOVE_FILES=$true; irm https://raw.githubusercontent.c
 
 - CMake ≥ 3.15
 - Visual Studio 2019+ 或 Build Tools for Visual Studio
-- Windows SDK（包含 wevtapi.lib / winhttp.lib）
+- Windows 10/11 SDK（包含 C++/WinRT、wevtapi.lib、winhttp.lib 和 windowsapp.lib）
 
 ### 编译
 
 ```powershell
-cd cpp
-cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+powershell.exe -NoProfile -File .\tests\test-install.ps1
+pwsh.exe -NoProfile -File .\tests\test-install.ps1
 ```
+
+CTest 的测试程序单独输出到 `build/tests`。本地回归测试使用隔离配置、模拟推送和只读系统日志，不会向真实渠道发送通知或注册系统任务。
 
 ---
 

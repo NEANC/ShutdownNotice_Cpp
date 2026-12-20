@@ -68,7 +68,7 @@ jobs:
       # ----------------------------------------------------------
       - name: 验证计划任务
         run: |
-          & "$env:GITHUB_WORKSPACE\tests\verify-install.ps1"
+          & "$env:GITHUB_WORKSPACE\tests\verify-install.ps1" -TaskFolder "Shutdown Notice CI" -InstallPath "$env:RUNNER_TEMP\SN-Test"
 
       # ----------------------------------------------------------
       # 4. 卸载清理
@@ -87,7 +87,7 @@ jobs:
       - name: 确认无残留
         if: always()
         run: |
-          $folder = "Shutdown Notice"
+          $folder = "Shutdown Notice CI"
 
           cmd.exe /c "schtasks /query /tn `"$folder`" >nul 2>nul"
           $queryExit = $LASTEXITCODE

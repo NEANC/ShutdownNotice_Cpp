@@ -9,11 +9,14 @@
  * poweron: 开机通知
  * 获取当前计算机名和时间，通过已配置的通知渠道推送开机告知
  */
-int main() {
+int main(int argc, char* argv[]) {
 #ifdef SN_DEBUG_TIMING
     init_debug_console_utf8();
 #endif
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--replay") return replay_events();
+        if (argc != 1) return 1;
+
         // 获取计算机名
         wchar_t computer_name[MAX_COMPUTERNAME_LENGTH + 1] = {};
         DWORD name_size = MAX_COMPUTERNAME_LENGTH + 1;
@@ -36,11 +39,11 @@ int main() {
         desp += wide_to_utf8(std::wstring_view(time_buf));
         desp += "** 时完成启动";
 
-        send_notify("系统启动完成", desp);
+        const bool sent = send_notify("系统启动完成", desp);
 #ifdef SN_DEBUG_TIMING
         debug_wait_if_enabled();
 #endif
-        return 0;
+        return sent ? 0 : 1;
     } catch (...) {
 #ifdef SN_DEBUG_TIMING
         debug_wait_if_enabled();

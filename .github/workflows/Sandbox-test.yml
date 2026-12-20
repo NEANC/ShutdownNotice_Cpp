@@ -8,7 +8,10 @@ on:
     branches: [master]
     paths:
       - 'install.ps1'
+      - 'install-core.ps1'
       - 'tests/test-install.ps1'
+      - 'tests/verify-install.ps1'
+      - 'tests/ci-install.ps1'
       - '.github/workflows/Sandbox-test.yml'
   workflow_dispatch:
 
