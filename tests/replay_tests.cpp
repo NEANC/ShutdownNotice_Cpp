@@ -158,6 +158,18 @@ int wmain(int argc, wchar_t* argv[]) {
     }, 0));
     CHECK(attempts == 4 && position(state, L"6006") == base + 7);
 
+    // 新的实时任务同时送达上一次未确认的关机，只有旧记录标注补发。
+    log.push_back(event(6006, base + 9));
+    log.push_back(event(6006, base + 10));
+    log.back().date = L"2026-12-20 08:15:03";
+    sent.clear();
+    CHECK(deliver_pending(state, reader, 6006, base + 10, send, 0));
+    CHECK(sent.size() == 2);
+    CHECK(sent[0].find("上次关机（补发）") == 0 && sent[0].find("2026-12-19 16:28:22") != std::string::npos);
+    CHECK(sent[0].find("上次关机", sent[0].find("6006")) != std::string::npos);
+    CHECK(sent[1].find("计算机已关闭") == 0 && sent[1].find("2026-12-20 08:15:03") != std::string::npos);
+    CHECK(sent[1].find("补发") == std::string::npos && position(state, L"6006") == base + 10);
+
     log = {event(41, 2), event(6008, 3), event(6005, 4)};
     sent.clear();
     CHECK(deliver_pending(state, reader, 0, 0, send, 0));

@@ -134,15 +134,16 @@ BatchResult deliver_batch(const fs::path& path, const EventSource& source, unsig
         const auto id = event.event_id;
         auto& position = state.ids.at(id);
         if (event.record_id <= position || failed.count(id)) continue;
+        const bool previous_shutdown = id == 6006 && (!only || event.record_id < through);
         const char* title = nullptr;
         switch (id) {
             case 41:   title = "计算机在意外关闭的情况下自动重启"; break;
             case 6005: title = "系统启动完成"; break;
-            case 6006: title = only ? "计算机已关闭" : "上次关机（补发）"; break;
+            case 6006: title = previous_shutdown ? "上次关机（补发）" : "计算机已关闭"; break;
             case 6008: title = "计算机意外关闭"; break;
         }
         auto body = event_message(event);
-        if (id == 6006 && !only) body += "（上次关机补发）";
+        if (previous_shutdown) body += "（上次关机补发）";
         if (!send(title, body, only ? Delivery::Event : Delivery::Replay)) {
             failed.insert(id);
             continue;

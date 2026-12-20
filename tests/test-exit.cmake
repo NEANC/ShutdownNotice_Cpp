@@ -12,10 +12,10 @@ foreach(name IN ITEMS poweron poweroff ID1074)
 endforeach()
 
 # 首次补发只建立基准，随后执行不应进入普通开机通知或发送历史消息。
-file(REMOVE "${sandbox}/state.ini")
+file(REMOVE "${sandbox}/state.ini" "${sandbox}/config.ini")
 foreach(iteration IN ITEMS 1 2)
     execute_process(COMMAND "${sandbox}/poweron.exe" --replay RESULT_VARIABLE result TIMEOUT 10)
-    if(NOT result STREQUAL "0" OR NOT EXISTS "${sandbox}/state.ini")
+    if(NOT result STREQUAL "0" OR NOT EXISTS "${sandbox}/state.ini" OR EXISTS "${sandbox}/config.ini")
         message(FATAL_ERROR "Replay ${iteration} failed to establish a quiet baseline (${result})")
     endif()
 endforeach()

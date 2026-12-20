@@ -43,7 +43,7 @@ Windows 系统事件日志监控与通知工具，通过 Server酱 / 钉钉机�
 | EventLog | 6008 | 上次意外关机，与 41 分别发送 |
 | EventLog | 6005 | 系统启动完成，保留事件编号。同一条记录只通知一次 |
 
-四个事件任务和启动任务共用程序目录里的 `state.ini`，运行账户需要对该目录有写权限。首次安装以当前 System 日志末尾为基准，不发送之前的记录。升级时保留已有进度和配置，旧配置缺少的键会自动补齐。请同时更新所有程序和计划任务，旧版 `poweron.exe` 不支持补发。
+四个事件任务和启动任务共用程序目录里的 `state.ini`，运行账户需要对该目录有写权限。首次安装以当前 System 日志末尾为基准，不发送之前的记录。升级时保留已有进度和配置，旧配置缺少的键会自动补齐。显式传入的安装参数会更新对应配置，包括恢复为默认值。
 
 - 对这四类事件，即使配置了 `send_completed`，也要收到 HTTP 2xx 和至少一个所选渠道的成功回执才会更新进度。Server酱要求 `code = 0`，钉钉要求 `errcode = 0`。
 - 实时任务使用短超时。开机补发时各网络阶段超时为 5 秒，失败后每隔 15 秒重试一轮，最多额外 3 轮。同类记录按顺序确认，某类失败不影响其他类型。程序返回 0 表示成功或无需补发，非零表示处理失败。
@@ -73,6 +73,16 @@ Windows 系统事件日志监控与通知工具，通过 Server酱 / 钉钉机�
 
 请在 **管理员 PowerShell** 中运行。
 
+请使用支持 `--replay` 的发行版。安装器会先在独立目录下载并校验程序，再运行一次 `poweron.exe --replay` 建立日志基准。缺少任务所需程序、下载失败或旧版无法建立基准时，安装会在覆盖原程序前停止。升级时仍使用原有 `state.ini`。
+
+### 从本地构建安装或升级
+
+在仓库根目录执行下面的命令。将 `-ExeSource` 指向可信的正式程序目录即可跳过下载。只会复制七个正式程序，目录中的测试程序、配置和进度文件不会被复制。原来使用自定义安装目录的用户需同时指定原来的 `-InstallPath`。
+
+```powershell
+.\install-core.ps1 -ExeSource .\build\Release
+```
+
 ### 一键安装
 
 ```powershell
@@ -94,16 +104,17 @@ $SN_INSTALL_PATH='D:\Tools\Shutdown Notice'; irm https://raw.githubusercontent.c
 ### 安装指定版本
 
 ```powershell
-$SN_TAG='v0.1.0'; irm https://raw.githubusercontent.com/NEANC/ShutdownNotice_Cpp/master/install.ps1 | iex
+$SN_TAG = Read-Host '输入支持补发的 Release 标签'
+irm https://raw.githubusercontent.com/NEANC/ShutdownNotice_Cpp/master/install.ps1 | iex
 ```
 
 ### 组合参数
 
 ```powershell
-$SN_INSTALL_PATH='D:\Tools\SN'; $SN_TAG='v0.1.0'; irm https://raw.githubusercontent.com/NEANC/ShutdownNotice_Cpp/master/install.ps1 | iex
+$SN_INSTALL_PATH='D:\Tools\SN'; $SN_NOTIFY_MODE='failover'; irm https://raw.githubusercontent.com/NEANC/ShutdownNotice_Cpp/master/install.ps1 | iex
 
 # 国内源
-$SN_MIRROR='ghfast.top'; $SN_INSTALL_PATH='D:\Tools\SN'; $SN_TAG='v0.1.0';  irm https://ghfast.top/https://raw.githubusercontent.com/NEANC/ShutdownNotice_Cpp/master/install.ps1 | iex
+$SN_MIRROR='ghfast.top'; $SN_INSTALL_PATH='D:\Tools\SN'; irm https://ghfast.top/https://raw.githubusercontent.com/NEANC/ShutdownNotice_Cpp/master/install.ps1 | iex
 ```
 
 ### 传递参数安装

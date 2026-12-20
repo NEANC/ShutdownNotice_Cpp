@@ -7,6 +7,8 @@
     然后基于 XML 模板自动生成并注册所有事件触发任务。
 .PARAMETER InstallPath
     安装目录，默认为 "C:\Shutdown Notice"。
+.PARAMETER ExeSource
+    使用本地受信任的正式程序目录，跳过 GitHub 下载。
 .PARAMETER Repo
     GitHub 仓库，格式为 "owner/repo"，默认为 "NEANC/ShutdownNotice_Cpp"。
 .PARAMETER Tag
@@ -54,11 +56,12 @@ param(
     [string]$SendKey = "",
     [string]$AccessToken = "",
     [string]$Secret = "",
-    [string]$NotifyMode = "failover",
-    [string]$NotifyPrimary = "dingtalk",
-    [string]$AckMode = "response_header",
+    [string]$NotifyMode,
+    [string]$NotifyPrimary,
+    [string]$AckMode,
     [switch]$Uninstall,
-    [switch]$RemoveFiles
+    [switch]$RemoveFiles,
+    [string]$ExeSource
 )
 
 
@@ -216,7 +219,7 @@ function Write-Warn {
 function Get-FileSha256 {
     param([string]$FilePath)
     try {
-        $hash = (Get-FileHash -Path $FilePath -Algorithm SHA256 -ErrorAction Stop).Hash
+        $hash = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256 -ErrorAction Stop).Hash
         return $hash.ToLowerInvariant()
     } catch {
         Write-Err "无法计算文件哈希: $FilePath — $_"
@@ -255,7 +258,7 @@ function Invoke-DownloadWithRetry {
         }
         for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
             try {
-                Invoke-WebRequest -Uri $tryUrl -Headers $Headers -OutFile $OutFile -ErrorAction Stop
+                Invoke-WebRequest -Uri $tryUrl -Headers $Headers -OutFile $OutFile -UseBasicParsing -ErrorAction Stop
                 return $true
             } catch {
                 if ($attempt -ge $MaxRetries) { break }
@@ -265,7 +268,7 @@ function Invoke-DownloadWithRetry {
             }
         }
         # 移除失败的部分下载文件
-        Remove-Item $OutFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
     }
     return $false
 }
@@ -296,60 +299,74 @@ function Get-LatestRelease {
     }
 }
 
+# 只下载正式程序，失败时终止安装，避免用旧目录中的文件补齐缺项。
 function Invoke-Download {
+    param([string]$Destination, [string[]]$Programs)
+
     Write-Step "下载构建产物"
 
     $release = Get-LatestRelease
-    if (-not $release -or -not $release.assets) {
-        Write-Err "未找到可下载的构建产物"
-        exit 1
-    }
-
-    # 筛选 .exe 文件
-    $exeAssets = $release.assets | Where-Object { $_.name -match '\.exe$' }
-    if (-not $exeAssets) {
-        Write-Err "Release 中未找到 .exe 文件"
-        exit 1
-    }
-
-    # 创建安装目录
-    if (-not (Test-Path $InstallPath)) {
-        New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null
-        Write-OK "已创建目录: $InstallPath"
-    }
+    if (-not $release.assets) { throw "未找到可下载的构建产物" }
 
     $headers = @{ "Accept" = "application/octet-stream" }
     if ($Token) { $headers["Authorization"] = "Bearer $Token" }
 
-    $Script:VerifiedExes = @()
-
-    foreach ($asset in $exeAssets) {
-        $dest = Join-Path $InstallPath $asset.name
+    foreach ($asset in $release.assets) {
+        if ($asset.name -notin $Programs) { continue }
+        $dest = Join-Path $Destination $asset.name
         Write-Host "    下载: $($asset.name) ($('{0:N0}' -f $asset.size) bytes)"
         $success = Invoke-DownloadWithRetry -Url $asset.browser_download_url -OutFile $dest -Headers $headers -MirrorHost $Mirror
-        if (-not $success) {
-            Write-Err "下载失败: $($asset.name)"
-            continue
+        if (-not $success -or (Get-Item -LiteralPath $dest -ErrorAction Stop).Length -ne $asset.size) {
+            throw "下载失败或文件不完整: $($asset.name)"
+        }
+        if ($asset.digest -and $asset.digest -ne "sha256:$(Get-FileSha256 -FilePath $dest)") {
+            throw "SHA256 校验失败: $($asset.name)"
+        }
+        Write-OK "已下载: $($asset.name)"
+    }
+}
+
+# 在空目录验证 --replay 能建立基准。旧版即使忽略参数并正常退出也不能通过。
+function Install-Programs {
+    $required = @($Script:EventTasks | ForEach-Object { "ID$($_.ID).exe" }) + 'poweron.exe'
+    $programs = $required + 'poweroff.exe'
+    $root = (New-Item -ItemType Directory -Path $InstallPath -Force -ErrorAction Stop).FullName
+    $stage = Join-Path $root ([IO.Path]::GetRandomFileName())
+    $null = New-Item -ItemType Directory -Path $stage -ErrorAction Stop
+    try {
+        if ($ExeSource) {
+            Get-ChildItem -LiteralPath $ExeSource -File -ErrorAction Stop |
+                Where-Object Name -in $programs |
+                Copy-Item -Destination $stage -ErrorAction Stop
+        } else {
+            Invoke-Download -Destination $stage -Programs $programs
+        }
+        foreach ($name in $required) {
+            if (-not (Test-Path -LiteralPath (Join-Path $stage $name) -PathType Leaf)) {
+                throw "发行包缺少计划任务程序: $name"
+            }
         }
 
-        # SHA256 完整性校验（利用 GitHub API 返回的 digest 字段）
-        $expectedDigest = $asset.digest
-        if ($expectedDigest -and $expectedDigest -match '^sha256:([0-9a-fA-F]{64})$') {
-            $expected = $matches[1]
-            $actual = Get-FileSha256 -FilePath $dest
-            if ($actual -eq $expected) {
-                Write-OK "校验通过: $dest"
-                $Script:VerifiedExes += $dest
-            } else {
-                Write-Err "SHA256 校验失败: $($asset.name)"
-                Write-Err "  云端: $expected"
-                Write-Err "  本地: $actual"
-                Remove-Item $dest -Force -ErrorAction SilentlyContinue
-            }
-        } else {
-            Write-OK "已保存: $dest"
-            $Script:VerifiedExes += $dest
+        $baseline = Join-Path $stage 'state.ini'
+        $probe = Start-Process -FilePath (Join-Path $stage 'poweron.exe') -ArgumentList '--replay' `
+            -WorkingDirectory $stage -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+        if ($probe.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $baseline -PathType Leaf)) {
+            throw 'poweron.exe 不支持 --replay 或无法建立 System 日志基准，请使用支持补发的发行版'
         }
+
+        $state = Join-Path $root 'state.ini'
+        if (-not (Test-Path -LiteralPath $state)) {
+            Move-Item -LiteralPath $baseline -Destination $state -ErrorAction Stop
+        }
+        foreach ($name in $programs) {
+            $file = Join-Path $stage $name
+            if (Test-Path -LiteralPath $file) {
+                Copy-Item -LiteralPath $file -Destination $root -Force -ErrorAction Stop
+            }
+        }
+    } finally {
+        Get-ChildItem -LiteralPath $stage -File -Force | Remove-Item -Force
+        Remove-Item -LiteralPath $stage -Force
     }
 }
 
@@ -399,7 +416,7 @@ function New-EventTask {
         if ($createExit -eq 0) {
             Write-OK "已注册: $taskFullName"
         } else {
-            Write-Err "注册失败: $taskFullName — $result"
+            throw "注册失败: $taskFullName — $result"
         }
     } finally {
         Remove-Item $xmlFile -Force -ErrorAction SilentlyContinue
@@ -445,38 +462,10 @@ function New-BootTask {
         if ($createExit -eq 0) {
             Write-OK "已注册: $taskFullName"
         } else {
-            Write-Err "注册失败: $taskFullName — $result"
+            throw "注册失败: $taskFullName — $result"
         }
     } finally {
         Remove-Item $xmlFile -Force -ErrorAction SilentlyContinue
-    }
-}
-
-# 在任务注册前建立系统日志基准。升级时保留已确认的记录号。
-function Initialize-EventState {
-    $path = Join-Path $InstallPath 'state.ini'
-    if (Test-Path -LiteralPath $path) { return }
-
-    try {
-        $latest = Get-WinEvent -LogName System -MaxEvents 1 -ErrorAction Stop
-        $recordId = $latest.RecordId
-        $time = $latest.TimeCreated.ToFileTimeUtc()
-    } catch {
-        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
-        $recordId = 0
-        $time = 0
-    }
-    $lines = @('[LastNotified]')
-    foreach ($task in $Script:EventTasks) {
-        if ($task.ID -ne 1074) { $lines += "$($task.ID) = $recordId" }
-    }
-    $lines += @('', '[System]', "Time=$time")
-    $temp = Join-Path $InstallPath ([IO.Path]::GetRandomFileName())
-    try {
-        [IO.File]::WriteAllLines($temp, $lines, [Text.Encoding]::ASCII)
-        Move-Item -LiteralPath $temp -Destination $path -ErrorAction Stop
-    } finally {
-        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
     }
 }
 
@@ -486,7 +475,6 @@ function Initialize-NotificationConfig {
     if (-not (Test-Path -LiteralPath $path)) {
         # poweron 首次运行先生成配置，不依赖已存在的系统事件。
         $poweron = Join-Path $InstallPath 'poweron.exe'
-        if ($Script:VerifiedExes -notcontains $poweron) { throw '缺少已验证的 poweron.exe' }
         $null = & $poweron 1>$null 2>$null
         if (-not (Test-Path -LiteralPath $path)) { throw '无法初始化 config.ini' }
     }
@@ -515,7 +503,7 @@ function Initialize-NotificationConfig {
             if ($lines[$i] -match '^\s*(\w+)\s*=') {
                 $key = $Matches[1]
                 if ($keys.ContainsKey($key)) {
-                    if ($values[$key] -and $values[$key] -ne $keys[$key]) {
+                    if ($values[$key]) {
                         $lines[$i] = "$key = $($values[$key])"
                         $changed = $true
                     }
@@ -525,7 +513,8 @@ function Initialize-NotificationConfig {
             $i++
         }
         foreach ($key in $keys.Keys) {
-            $lines.Insert($i, "$key = $($values[$key])")
+            $value = if ($values[$key]) { $values[$key] } else { $keys[$key] }
+            $lines.Insert($i, "$key = $value")
             $changed = $true
         }
     }
@@ -542,7 +531,6 @@ function Initialize-NotificationConfig {
 
 # 注册独立事件任务以及开机补发任务。
 function Register-AllTasks {
-    Initialize-EventState
     Write-Step "注册计划任务"
 
     # 检查任务文件夹是否已存在（首次安装必然失败，用 cmd.exe 隔离）
@@ -555,11 +543,6 @@ function Register-AllTasks {
     foreach ($task in $Script:EventTasks) {
         $exeName = "ID$($task.ID).exe"
         $exePath = Join-Path $InstallPath $exeName
-
-        if (-not (Test-Path $exePath)) {
-            Write-Warn "跳过 $($task.Name): 找不到 $exePath"
-            continue
-        }
 
         New-EventTask -EventID $task.ID `
                       -TaskName $task.Name `
@@ -575,11 +558,9 @@ function Register-AllTasks {
 
     # poweron.exe — 启动通知，注册为 BootTrigger 计划任务
     $poweronExe = Join-Path $InstallPath "poweron.exe"
-    if (Test-Path $poweronExe) {
-        New-BootTask -TaskName "启动告知" `
-                     -Description "启动后延迟 30 秒补发未确认的 41、6005、6006、6008 事件" `
-                     -ExePath $poweronExe
-    }
+    New-BootTask -TaskName "启动告知" `
+                 -Description "启动后延迟 30 秒补发未确认的 41、6005、6006、6008 事件" `
+                 -ExePath $poweronExe
 }
 
 # 卸载
@@ -698,20 +679,17 @@ function Main {
     Write-Host "  Shutdown Notice 安装脚本" -ForegroundColor Magenta
     Write-Host "----------------------------------------" -ForegroundColor Magenta
     Write-Host "  安装路径: $InstallPath" -ForegroundColor Gray
-    Write-Host "  仓库:     $Repo" -ForegroundColor Gray
-    if ($Tag) {
-        Write-Host "  版本:     $Tag" -ForegroundColor Gray
+    if ($ExeSource) {
+        Write-Host "  程序来源: $ExeSource" -ForegroundColor Gray
     } else {
-        Write-Host "  版本:     最新 Release" -ForegroundColor Gray
+        Write-Host "  仓库:     $Repo" -ForegroundColor Gray
+        $version = if ($Tag) { $Tag } else { '最新 Release' }
+        Write-Host "  版本:     $version" -ForegroundColor Gray
     }
     Write-Host ""
 
-    # 下载构建产物
-    Invoke-Download
-
-    if ($Script:VerifiedExes) {
-        Initialize-NotificationConfig
-    }
+    Install-Programs
+    Initialize-NotificationConfig
 
     # 注册任务
     Register-AllTasks
