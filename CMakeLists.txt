@@ -20,6 +20,11 @@ if(MSVC)
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
 endif()
 
+# 让 C++/WinRT 在 C++17 下使用标准协程头，避免新版 MSVC 拒绝 <experimental/coroutine>。
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND MSVC_VERSION GREATER_EQUAL 1929)
+    set_source_files_properties(src/common.cpp PROPERTIES COMPILE_OPTIONS "/await:strict")
+endif()
+
 # Release 构建静默: 定义 NDEBUG 禁用所有控制台输出
 add_compile_definitions($<$<CONFIG:Release>:NDEBUG>)
 
