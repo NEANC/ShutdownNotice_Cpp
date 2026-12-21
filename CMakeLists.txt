@@ -20,6 +20,11 @@ if(MSVC)
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
 endif()
 
+# 让 C++/WinRT 在 C++17 下使用标准协程头，避免新版 MSVC 拒绝 <experimental/coroutine>。
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND MSVC_VERSION GREATER_EQUAL 1929)
+    set_source_files_properties(src/common.cpp PROPERTIES COMPILE_OPTIONS "/await:strict")
+endif()
+
 # Release 构建静默: 定义 NDEBUG 禁用所有控制台输出
 add_compile_definitions($<$<CONFIG:Release>:NDEBUG>)
 
@@ -28,9 +33,10 @@ add_compile_definitions($<$<CONFIG:Release>:NDEBUG>)
 # ============================================================
 add_library(common STATIC
     src/common.cpp
+    src/replay.cpp
 )
 target_include_directories(common PUBLIC include)
-target_link_libraries(common PUBLIC wevtapi winhttp crypt32 bcrypt)
+target_link_libraries(common PUBLIC wevtapi winhttp crypt32 bcrypt windowsapp)
 target_compile_definitions(common PUBLIC ${COMMON_DEFS})
 
 # ============================================================
@@ -38,9 +44,10 @@ target_compile_definitions(common PUBLIC ${COMMON_DEFS})
 # ============================================================
 add_library(common_dbg STATIC
     src/common.cpp
+    src/replay.cpp
 )
 target_include_directories(common_dbg PUBLIC include)
-target_link_libraries(common_dbg PUBLIC wevtapi winhttp crypt32 bcrypt)
+target_link_libraries(common_dbg PUBLIC wevtapi winhttp crypt32 bcrypt windowsapp)
 target_compile_definitions(common_dbg PUBLIC ${COMMON_DEFS})
 target_compile_definitions(common_dbg PRIVATE SN_DEBUG_TIMING)
 
@@ -133,3 +140,18 @@ target_compile_definitions(poweron_dbg PRIVATE ${COMMON_DEFS} SN_DEBUG_TIMING)
 # ============================================================
 install(TARGETS poweroff poweron ID41 ID1074 ID6005 ID6006 ID6008
         RUNTIME DESTINATION bin)
+
+include(CTest)
+if(BUILD_TESTING)
+    foreach(test IN ITEMS notification replay)
+        add_executable(${test}_tests tests/${test}_tests.cpp)
+        target_link_libraries(${test}_tests PRIVATE common)
+        set_target_properties(${test}_tests PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+        add_test(NAME ${test} COMMAND ${test}_tests)
+    endforeach()
+    add_test(NAME system_event_query COMMAND replay_tests --system)
+    add_test(NAME notification_exit_codes COMMAND ${CMAKE_COMMAND}
+        -DEXE_DIR=$<TARGET_FILE_DIR:poweron>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-exit.cmake)
+endif()

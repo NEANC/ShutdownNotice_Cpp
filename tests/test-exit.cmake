@@ -1,0 +1,21 @@
+# 空配置必须报告失败，隔离调用者的环境和真实配置。
+set(ENV{SC_SENDKEY} "")
+set(sandbox "${CMAKE_CURRENT_BINARY_DIR}/tests/exit")
+file(MAKE_DIRECTORY "${sandbox}")
+file(WRITE "${sandbox}/config.ini" "[notify]\nmode = failover\n")
+foreach(name IN ITEMS poweron poweroff ID1074)
+    file(COPY "${EXE_DIR}/${name}.exe" DESTINATION "${sandbox}")
+    execute_process(COMMAND "${sandbox}/${name}.exe" RESULT_VARIABLE result TIMEOUT 10)
+    if(NOT result STREQUAL "1")
+        message(SEND_ERROR "${name} returned ${result} with no notification channel")
+    endif()
+endforeach()
+
+# 首次补发只建立基准，随后执行不应进入普通开机通知或发送历史消息。
+file(REMOVE "${sandbox}/state.ini" "${sandbox}/config.ini")
+foreach(iteration IN ITEMS 1 2)
+    execute_process(COMMAND "${sandbox}/poweron.exe" --replay RESULT_VARIABLE result TIMEOUT 10)
+    if(NOT result STREQUAL "0" OR NOT EXISTS "${sandbox}/state.ini" OR EXISTS "${sandbox}/config.ini")
+        message(FATAL_ERROR "Replay ${iteration} failed to establish a quiet baseline (${result})")
+    endif()
+endforeach()

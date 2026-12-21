@@ -1,10 +1,14 @@
 #include "common.h"
+#include "notify.h"
+#include "replay.h"
 
 #include <windows.h>
 #include <winevt.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <wincrypt.h>
+#include <winrt/Windows.Data.Json.h>
+#include <wrl/wrappers/corewrappers.h>
 
 #include <algorithm>
 #include <array>
@@ -14,6 +18,8 @@
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <memory>
+#include <stdexcept>
 #include <sstream>
 #include <vector>
 
@@ -159,22 +165,19 @@ static constexpr const char* DINGTALK_BASE_URL =
     "https://oapi.dingtalk.com/robot/send?access_token=";
 
 
-/** 一次性读取配置文件并缓存所有键值 */
+/** 定位共享配置和事件状态所在的程序目录。 */
+static std::filesystem::path program_directory() {
+    wchar_t path[MAX_PATH];
+    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!len || len >= MAX_PATH) throw std::runtime_error("Invalid executable path");
+    return std::filesystem::path(path).parent_path();
+}
+
+/** 从程序所在目录加载配置，避免计划任务工作目录不同而读取错误文件。 */
 static void load_config() {
     if (g_config.loaded) return;
     g_config.loaded = true;
-
-    wchar_t exe_path[MAX_PATH] = {};
-    DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return;
-
-    std::wstring_view exe_view(exe_path, len);
-    auto last_sep = exe_view.find_last_of(L"\\/");
-    if (last_sep == std::wstring_view::npos) return;
-
-    std::wstring config_path(exe_view.substr(0, last_sep + 1));
-    config_path += CONFIG_FILE;
-
+    auto config_path = program_directory() / CONFIG_FILE;
     std::ifstream file(config_path);
     if (!file.is_open()) {
         std::ofstream out(config_path);
@@ -345,12 +348,27 @@ static void append_json_escaped(std::string& out, std::string_view s) {
 }
 
 
-/**
- * 通用 HTTP POST JSON 请求
- */
+/** 只接受顶层数值为零的业务结果，拒绝空响应、类型错误和嵌套的同名字段。 */
+bool response_accepted(unsigned long status, std::string_view body, const wchar_t* field) {
+    if (status < 200 || status >= 300) return false;
+    if (!field) return true;
+    Microsoft::WRL::Wrappers::RoInitializeWrapper apartment(RO_INIT_MULTITHREADED);
+    if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) return false;
+    try {
+        using namespace winrt::Windows::Data::Json;
+        // 工厂和当前 COM 单元同寿命，避免在下一条回执中复用失效的缓存。
+        auto parser = winrt::try_get_activation_factory<JsonObject, IJsonObjectStatics>();
+        return parser && parser.Parse(winrt::to_hstring(body)).GetNamedNumber(field) == 0;
+    } catch (const winrt::hresult_error&) {
+        return false;
+    }
+}
+
+/** 通用 HTTP POST JSON 请求。 */
 static bool http_post_json(const std::wstring& host, WORD port,
                            const std::wstring& path, bool use_ssl,
-                           const std::string& json_body) {
+                           const std::string& json_body, Delivery delivery,
+                           const wchar_t* result_field) {
     SN_TIMER("http.total");
 
     HINTERNET hSession = nullptr;
@@ -388,11 +406,12 @@ static bool http_post_json(const std::wstring& host, WORD port,
         return false;
     }
 
-    WinHttpSetTimeouts(hRequest,
-                       HTTP_RESOLVE_TIMEOUT_MS,
-                       HTTP_CONNECT_TIMEOUT_MS,
-                       HTTP_SEND_TIMEOUT_MS,
-                       HTTP_RECEIVE_TIMEOUT_MS);
+    if (delivery == Delivery::Replay) {
+        WinHttpSetTimeouts(hRequest, 5000, 5000, 5000, 5000);
+    } else {
+        WinHttpSetTimeouts(hRequest, HTTP_RESOLVE_TIMEOUT_MS, HTTP_CONNECT_TIMEOUT_MS,
+                           HTTP_SEND_TIMEOUT_MS, HTTP_RECEIVE_TIMEOUT_MS);
+    }
 
     // 强制 TLS 1.2: oapi.dingtalk.com 要求 TLS 1.2+
     DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
@@ -422,7 +441,7 @@ static bool http_post_json(const std::wstring& host, WORD port,
 
     // 极速模式: 发送完成即返回，不等待服务器响应
     load_config();
-    if (g_config.ack_mode == "send_completed") {
+    if (delivery == Delivery::Configured && g_config.ack_mode == "send_completed") {
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
@@ -437,11 +456,25 @@ static bool http_post_json(const std::wstring& host, WORD port,
     DWORD status_code = 0;
     DWORD status_size = sizeof(status_code);
     if (ok) {
-        WinHttpQueryHeaders(
+        ok = WinHttpQueryHeaders(
             hRequest,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX,
             &status_code, &status_size, WINHTTP_NO_HEADER_INDEX);
+    }
+
+    std::string body;
+    if (ok && delivery != Delivery::Configured && status_code >= 200 && status_code < 300) {
+        char buffer[4096];
+        DWORD bytes = 0;
+        do {
+            ok = WinHttpReadData(hRequest, buffer, sizeof(buffer), &bytes);
+            if (!ok || body.size() + bytes > 65536) {
+                ok = FALSE;
+                break;
+            }
+            body.append(buffer, bytes);
+        } while (bytes);
     }
 
     WinHttpCloseHandle(hRequest);
@@ -453,8 +486,8 @@ static bool http_post_json(const std::wstring& host, WORD port,
         return false;
     }
 
-    if (status_code < 200 || status_code >= 300) {
-        DEBUG_FPRINTF(stderr, "[错误] 服务器返回 HTTP %lu\n", status_code);
+    if (!response_accepted(status_code, body, delivery == Delivery::Configured ? nullptr : result_field)) {
+        DEBUG_FPRINTF(stderr, "[错误] 推送未获确认，HTTP %lu\n", status_code);
         return false;
     }
 
@@ -464,193 +497,135 @@ static bool http_post_json(const std::wstring& host, WORD port,
 
 // 事件日志查询
 
-/** EvtRenderEventValues 属性路径 */
-static constexpr const wchar_t* EVT_PROP_TIME = L"Event/System/TimeCreated/@SystemTime";
-static constexpr const wchar_t* EVT_PROP_COMPUTER = L"Event/System/Computer";
-static constexpr const wchar_t* EVT_PROP_PROVIDER = L"Event/System/Provider/@Name";
+using EventHandle = std::unique_ptr<void, decltype(&EvtClose)>;
 
-
-/** 是否需要完整的事件消息 (仅 1074 用户关机原因需原文) */
-static bool need_full_event_message(unsigned long event_id) {
-    return event_id == 1074;
-}
-
-
-/** 固定事件描述 (非 1074 事件跳过 EvtFormatMessage 开销) */
-static const wchar_t* fast_event_desc_w(unsigned long event_id) {
-    switch (event_id) {
+/** 仅 1074 需要从发布者的消息资源中提取关机原因。 */
+static std::wstring event_description(EVT_HANDLE event, unsigned long id, const wchar_t* provider) {
+    switch (id) {
         case 41:   return L"系统未正常关机即重启";
         case 6005: return L"事件日志服务已启动";
         case 6006: return L"事件日志服务已停止";
         case 6008: return L"上一次系统关闭是意外的";
-        default:   return L"系统事件已触发";
+        case 1074: break;
+        default:   return {};
+    }
+    EventHandle publisher(provider ? EvtOpenPublisherMetadata(nullptr, provider, nullptr, 0, 0)
+                                   : nullptr, EvtClose);
+    DWORD size = 0;
+    EvtFormatMessage(publisher.get(), event, 0, 0, nullptr, EvtFormatMessageEvent, 0, nullptr, &size);
+    if (!size) return {};
+    std::wstring result(size, L'\0');
+    if (!EvtFormatMessage(publisher.get(), event, 0, 0, nullptr, EvtFormatMessageEvent,
+                          size, result.data(), &size)) return {};
+    while (!result.empty() && (result.back() == L'\0' || result.back() == L'\n' || result.back() == L'\r'))
+        result.pop_back();
+    return result;
+}
+
+/** 使用系统属性的原始类型，记录号与 UTC 时间均保留完整 64 位。 */
+static bool render_event(EVT_HANDLE context, EVT_HANDLE event, EventInfo& info, bool describe) {
+    DWORD size = 0, count = 0;
+    if (!EvtRender(context, event, EvtRenderEventValues, 0, nullptr, &size, &count) &&
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER) return false;
+    std::vector<BYTE> buffer(size);
+    if (!EvtRender(context, event, EvtRenderEventValues, size, buffer.data(), &size, &count)
+        || count < EvtSystemPropertyIdEND) return false;
+    const auto values = reinterpret_cast<const EVT_VARIANT*>(buffer.data());
+    if (values[EvtSystemEventRecordId].Type != EvtVarTypeUInt64 ||
+        values[EvtSystemTimeCreated].Type != EvtVarTypeFileTime) return false;
+    info.event_id = values[EvtSystemEventID].UInt16Val;
+    info.record_id = values[EvtSystemEventRecordId].UInt64Val;
+    info.file_time = values[EvtSystemTimeCreated].FileTimeVal;
+    if (!describe) return true;
+
+    FILETIME ft{static_cast<DWORD>(info.file_time), static_cast<DWORD>(info.file_time >> 32)};
+    SYSTEMTIME utc{}, local{};
+    if (!FileTimeToSystemTime(&ft, &utc) || !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local))
+        return false;
+    wchar_t date[32];
+    swprintf_s(date, L"%04u-%02u-%02u %02u:%02u:%02u", local.wYear, local.wMonth,
+               local.wDay, local.wHour, local.wMinute, local.wSecond);
+    info.date = date;
+    if (values[EvtSystemComputer].Type == EvtVarTypeString)
+        info.computer = values[EvtSystemComputer].StringVal;
+    info.desc = event_description(event, info.event_id, values[EvtSystemProviderName].StringVal);
+    return true;
+}
+
+/** 倒序查询只取一条，正序读取整个区间。区分查询失败和正常读完。 */
+static bool read_system(const std::wstring& xpath, bool latest, bool describe,
+                        std::vector<EventInfo>& result) {
+    DWORD direction = latest ? EvtQueryReverseDirection : EvtQueryForwardDirection;
+    EventHandle query(EvtQuery(nullptr, EVENT_CHANNEL, xpath.c_str(),
+                               EvtQueryChannelPath | direction), EvtClose);
+    EventHandle context(EvtCreateRenderContext(0, nullptr, EvtRenderContextSystem), EvtClose);
+    if (!query || !context) return false;
+    for (;;) {
+        EVT_HANDLE raw = nullptr;
+        DWORD returned = 0;
+        if (!EvtNext(query.get(), 1, &raw, INFINITE, 0, &returned))
+            return GetLastError() == ERROR_NO_MORE_ITEMS;
+        EventHandle event(raw, EvtClose);
+        if (!render_event(context.get(), event.get(), result.emplace_back(), describe)) return false;
+        if (latest) return true;
     }
 }
 
-
-/**
- * 通用事件查询核心 — 执行 EvtQuery→EvtNext→EvtRender→EvtFormatMessage 流水线
- *
- * @param xpath     XPath 查询表达式
- * @param flags     EvtQuery 标志 (EvtQueryChannelPath 自动追加)
- * @param info      输出 EventInfo
- * @param event_id  事件 ID (用于决定是否执行 EvtFormatMessage)
- * @return true 成功
- */
-static bool query_event_core(const wchar_t* xpath, DWORD flags,
-                             EventInfo& info, unsigned long event_id) {
-    EVT_HANDLE hResults = EvtQuery(
-        nullptr, EVENT_CHANNEL, xpath,
-        EvtQueryChannelPath | flags);
-    if (!hResults) {
-        DEBUG_FPRINTF(stderr, "[错误] EvtQuery 失败: GLE=%lu\n", GetLastError());
-        return false;
-    }
-
-    EVT_HANDLE hEvent = nullptr;
-    DWORD dwReturned = 0;
-    BOOL ok = EvtNext(hResults, 1, &hEvent, 0, 0, &dwReturned);
-    DWORD evtNextErr = GetLastError();
-    EvtClose(hResults);
-
-    if (!ok) {
-        if (evtNextErr == ERROR_NO_MORE_ITEMS || evtNextErr == ERROR_TIMEOUT)
-            return false;
-        DEBUG_FPRINTF(stderr, "[错误] EvtNext 失败: GLE=%lu\n", evtNextErr);
-        return false;
-    }
-    if (dwReturned == 0) return false;
-
-    const wchar_t* properties[] = {EVT_PROP_TIME, EVT_PROP_COMPUTER, EVT_PROP_PROVIDER};
-    EVT_HANDLE hContext = EvtCreateRenderContext(3, properties, EvtRenderContextValues);
-    if (!hContext) {
-        DEBUG_FPRINTF(stderr, "[错误] EvtCreateRenderContext 失败: GLE=%lu\n", GetLastError());
-        EvtClose(hEvent);
-        return false;
-    }
-
-    DWORD render_size = 0;
-    DWORD props = 0;
-    BOOL render_ok = EvtRender(hContext, hEvent, EvtRenderEventValues,
-                               0, nullptr, &render_size, &props);
-    if (!render_ok && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
-        DEBUG_FPRINTF(stderr, "[错误] EvtRender 获取缓冲区失败: GLE=%lu\n", GetLastError());
-        EvtClose(hContext);
-        EvtClose(hEvent);
-        return false;
-    }
-
-    std::vector<BYTE> render_buffer(render_size);
-    render_ok = EvtRender(hContext, hEvent, EvtRenderEventValues,
-                          render_size, render_buffer.data(), &render_size, &props);
-    EvtClose(hContext);
-    if (!render_ok || props < 3) {
-        DEBUG_FPRINTF(stderr, "[错误] EvtRender 失败: GLE=%lu\n", GetLastError());
-        EvtClose(hEvent);
-        return false;
-    }
-
-    auto* values = reinterpret_cast<PEVT_VARIANT>(render_buffer.data());
-
-    if (values[0].Type == EvtVarTypeFileTime && values[0].FileTimeVal) {
-        FILETIME ft;
-        ULONGLONG ft_val = values[0].FileTimeVal;
-        ft.dwLowDateTime = static_cast<DWORD>(ft_val & 0xFFFFFFFF);
-        ft.dwHighDateTime = static_cast<DWORD>(ft_val >> 32);
-
-        SYSTEMTIME utc, local;
-        FileTimeToSystemTime(&ft, &utc);
-        SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local);
-
-        wchar_t buf[32];
-        swprintf_s(buf, L"%04d-%02d-%02d %02d:%02d:%02d",
-                   local.wYear, local.wMonth, local.wDay,
-                   local.wHour, local.wMinute, local.wSecond);
-        info.date = buf;
-    }
-
-    if (values[1].Type == EvtVarTypeString && values[1].StringVal) {
-        info.computer = values[1].StringVal;
-    }
-
-    // 非 1074 → 固定描述，跳过 EvtFormatMessage
-    if (!need_full_event_message(event_id)) {
-        info.desc = fast_event_desc_w(event_id);
-        EvtClose(hEvent);
-        return true;
-    }
-
-    // --- 仅 1074: EvtFormatMessage ---
-    std::wstring provider_name;
-    if (values[2].Type == EvtVarTypeString && values[2].StringVal) {
-        provider_name = values[2].StringVal;
-    }
-
-    EVT_HANDLE hPublisher = nullptr;
-    if (!provider_name.empty()) {
-        hPublisher = EvtOpenPublisherMetadata(
-            nullptr, provider_name.c_str(), nullptr, 0, 0);
-    }
-
-    DWORD msg_size = 0;
-    EvtFormatMessage(hPublisher, hEvent, 0, 0, nullptr,
-                     EvtFormatMessageEvent, 0, nullptr, &msg_size);
-
-    if (msg_size > 0) {
-        std::wstring msg_buffer(msg_size, L'\0');
-        ok = EvtFormatMessage(
-            hPublisher, hEvent, 0, 0, nullptr,
-            EvtFormatMessageEvent, msg_size,
-            msg_buffer.data(), &msg_size);
-        if (ok) {
-            while (!msg_buffer.empty() &&
-                   (msg_buffer.back() == L'\0' ||
-                    msg_buffer.back() == L'\n' ||
-                    msg_buffer.back() == L'\r')) {
-                msg_buffer.pop_back();
-            }
-            info.desc = std::move(msg_buffer);
-        }
-    }
-
-    if (hPublisher) EvtClose(hPublisher);
-    EvtClose(hEvent);
-    return !info.date.empty() || !info.desc.empty();
+/** 查询最新记录或核对旧记录的时间，不做消息格式化。 */
+static bool lookup_record(RecordId record, EventInfo& info) {
+    std::vector<EventInfo> records;
+    const std::wstring xpath = record ? L"*[System[EventRecordID=" + std::to_wstring(record) + L"]]" : L"*";
+    if (!read_system(xpath, true, false, records)) return false;
+    info = records.empty() ? EventInfo{} : std::move(records.front());
+    return true;
 }
 
+/** 限定日志来源，避免其他发布者使用同一事件编号时误报。 */
+static std::wstring provider_filter(unsigned long id) {
+    if (id == 41) return L"Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41";
+    if (id == 1074) return L"EventID=1074";
+    if (id) return L"Provider[@Name='EventLog'] and EventID=" + std::to_wstring(id);
+    return L"(Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41) or "
+           L"(Provider[@Name='EventLog'] and (EventID=6005 or EventID=6006 or EventID=6008))";
+}
 
+/** 在一次固定的日志快照中按记录号正序读取待推送事件。 */
+static bool read_range(RecordId after, RecordId through, unsigned long only,
+                       std::vector<EventInfo>& result) {
+    auto xpath = L"*[System[EventRecordID > " + std::to_wstring(after) +
+                 L" and EventRecordID <= " + std::to_wstring(through) +
+                 L" and (" + provider_filter(only) + L")]]";
+    return read_system(xpath, false, true, result);
+}
+
+const EventSource system_events{lookup_record, read_range};
+
+/** 无记录号时查询该类型最新一条事件。 */
 bool query_latest_event(unsigned long event_id, EventInfo& info) {
     SN_TIMER("query_latest_event");
-
-    wchar_t query[256];
-    swprintf_s(query, L"*[System[(EventID=%lu)]]", event_id);
-
-    return query_event_core(query, EvtQueryReverseDirection, info, event_id);
+    std::vector<EventInfo> records;
+    if (!read_system(L"*[System[" + provider_filter(event_id) + L"]]", true, true, records)
+        || records.empty()) return false;
+    info = std::move(records.front());
+    return true;
 }
 
-
-/**
- * 按 EventRecordID 精确查询事件 (用于 1074 fast path)
- * 避免短时间内多个 1074 时取错记录
- */
-static bool query_event_by_record_id(unsigned long long record_id,
-                                     unsigned long event_id,
-                                     EventInfo& info) {
-    SN_TIMER("query_event_by_record_id");
-
-    wchar_t query[256];
-    swprintf_s(query,
-        L"*[System[(EventID=%lu) and (EventRecordID=%llu)]]",
-        event_id, record_id);
-
-    return query_event_core(query, 0, info, event_id);
+/** 按任务记录编号获取原始关机原因，避免短时间内多个 1074 混淆。 */
+static bool query_shutdown(RecordId record, EventInfo& info) {
+    if (!record) return query_latest_event(1074, info);
+    std::vector<EventInfo> records;
+    if (!read_system(L"*[System[EventID=1074 and EventRecordID=" + std::to_wstring(record) + L"]]",
+                     true, true, records) || records.empty()) return false;
+    info = std::move(records.front());
+    return true;
 }
 
 
 // 通知接口实现
 
+/** 发送 Server酱 消息，受跟踪事件检查 code。 */
 bool send_serverchan_notify(const std::string& title,
-                            const std::string& desp) {
+                            const std::string& desp, Delivery delivery) {
     const auto& sendkey = get_sendkey();
     if (sendkey.empty()) {
         DEBUG_FPRINTF(stderr, "[ServerChan] 未配置 sendkey, 跳过\n");
@@ -669,12 +644,13 @@ bool send_serverchan_notify(const std::string& title,
     std::wstring path = L"/" + wsendkey + L".send";
 
     return http_post_json(SERVER_HOST, INTERNET_DEFAULT_HTTPS_PORT,
-                          path, true, json_body);
+                          path, true, json_body, delivery, L"code");
 }
 
 
+/** 发送钉钉机器人消息，受跟踪事件检查 errcode。 */
 bool send_dingtalk_notify(const std::string& title,
-                          const std::string& desp) {
+                          const std::string& desp, Delivery delivery) {
     load_config();
     const auto& access_token = g_config.dingtalk_access_token;
     if (access_token.empty()) {
@@ -733,51 +709,26 @@ bool send_dingtalk_notify(const std::string& title,
     std::wstring wpath(path.begin(), path.end());
 
     return http_post_json(whost, INTERNET_DEFAULT_HTTPS_PORT,
-                          wpath, true, json_body);
+                          wpath, true, json_body, delivery, L"errcode");
 }
 
 
-void send_notify(const std::string& title, const std::string& desp) {
+/** 统一返回所选策略的发送结果，供退出码与事件进度共用。 */
+bool send_notify(const std::string& title, const std::string& desp, Delivery delivery) {
     SN_TIMER("send_notify");
     load_config();
-
-    const auto& mode = g_config.notify_mode;
-    const bool has_dingtalk = !g_config.dingtalk_access_token.empty();
-    const bool has_serverchan = !get_sendkey().empty();
-
-    // primary_only: 仅发主通道
-    if (mode == "primary_only") {
-        if (g_config.notify_primary == "serverchan") {
-            send_serverchan_notify(title, desp);
-        } else {
-            send_dingtalk_notify(title, desp);
-        }
-        return;
-    }
-
-    // failover: 主通道失败后尝试备用
-    if (mode == "failover") {
-        if (g_config.notify_primary == "serverchan") {
-            if (send_serverchan_notify(title, desp)) return;
-            send_dingtalk_notify(title, desp);
-        } else {
-            if (send_dingtalk_notify(title, desp)) return;
-            send_serverchan_notify(title, desp);
-        }
-        return;
-    }
-
-    // both_sequential (默认): 双渠道都发
-    bool serverchan_ok = false;
-    bool dingtalk_ok = false;
-    if (has_serverchan) serverchan_ok = send_serverchan_notify(title, desp);
-    if (has_dingtalk)   dingtalk_ok   = send_dingtalk_notify(title, desp);
-
-    if (!serverchan_ok && !dingtalk_ok) {
-        DEBUG_FPRINTF(stderr, "[通知] 所有渠道推送均失败\n");
-    }
+    return notify_channels(g_config.notify_mode, g_config.notify_primary,
+        [&] { return send_serverchan_notify(title, desp, delivery); },
+        [&] { return send_dingtalk_notify(title, desp, delivery); });
 }
 
+
+/** 实时推送与补发使用相同事件格式，时间取自系统日志。 */
+std::string event_message(const EventInfo& event) {
+    return "**事件ID: " + std::to_string(event.event_id) +
+           "**  \n\n**时间**: " + wide_to_utf8(event.date) +
+           "  \n\n**详情**: " + wide_to_utf8(event.desc);
+}
 
 // 命令行解析 & process_event_notify
 
@@ -855,65 +806,29 @@ bool parse_event_args(int argc, wchar_t* argv[], EventArgs& out) {
 }
 
 
-int process_event_notify(unsigned long event_id,
-                         const std::string& title,
-                         const std::string& event_label) {
-    return process_event_notify(event_id, title, event_label, nullptr);
-}
-
-
-int process_event_notify(unsigned long event_id,
-                         const std::string& title,
-                         const std::string& event_label,
-                         const EventArgs* args) {
+/** 1074 不进入状态锁或重试流程，其他实时任务只推进至触发记录。 */
+int process_event_notify(unsigned long event_id, const EventArgs* args) {
     SN_TIMER("process_event_notify");
     try {
+        RecordId record = args && is_usable_event_args(event_id, *args) ? args->record_id : 0;
         EventInfo info;
-
-        if (args && is_usable_event_args(event_id, *args)) {
-            // fast path: 使用 Task Scheduler 传入的字段
-            info.date = args->system_time;
-            info.computer = args->computer;
-            if (event_id != 1074) {
-                info.desc = fast_event_desc_w(event_id);
-            } else if (args->record_id != 0ULL) {
-                // 1074 + EventRecordID: 精确查询触发任务的那条事件
-                if (!query_event_by_record_id(args->record_id,
-                                              event_id, info)) {
-                    DEBUG_FPRINTF(stderr, "[错误] 未找到 EventRecordID=%llu 的 EventID=%lu 记录\n",
-                        args->record_id, event_id);
-                    return 1;
-                }
-            } else {
-                // 1074 无 record_id: 回退到查询最新
-                if (!query_latest_event(event_id, info)) {
-                    DEBUG_FPRINTF(stderr, "[错误] 未在系统日志中找到 EventID=%lu 的记录\n", event_id);
-                    return 1;
-                }
-            }
-        } else {
-            // fallback: 查日志
-            if (!query_latest_event(event_id, info)) {
-                DEBUG_FPRINTF(stderr, "[错误] 未在系统日志中找到 EventID=%lu 的记录\n", event_id);
-                return 1;
-            }
+        if (event_id == 1074) {
+            if (!query_shutdown(record, info)) return 1;
+            return send_notify("计算机正在关闭", event_message(info)) ? 0 : 1;
         }
-
-        // 构建 Markdown 格式的通知内容
-        std::string desp;
-        desp.reserve(256);
-        desp += "**";
-        desp += event_label;
-        desp += "**  \n\n";
-        desp += "**时间**: ";
-        desp += wide_to_utf8(info.date);
-        desp += "  \n\n";
-        desp += "**详情**: ";
-        desp += wide_to_utf8(info.desc);
-
-        send_notify(title, desp);
-        return 0;
+        if (!record) {
+            if (!query_latest_event(event_id, info)) return 1;
+            record = info.record_id;
+        }
+        return deliver_pending(program_directory() / L"state.ini", system_events,
+                               event_id, record, send_notify) ? 0 : 1;
     } catch (...) {
         return 1;
     }
+}
+
+/** 只在 --replay 模式下补发，不另外发送独立开机消息。 */
+int replay_events() {
+    return deliver_pending(program_directory() / L"state.ini", system_events,
+                           0, 0, send_notify) ? 0 : 1;
 }

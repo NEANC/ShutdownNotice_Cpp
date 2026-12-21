@@ -40,3 +40,6 @@ gpt*.md
 ds*.md
 # 日志文件夹
 logs/
+# 本机事件通知进度
+state.ini
+state.ini.tmp
